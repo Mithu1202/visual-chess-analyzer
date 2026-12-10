@@ -2,7 +2,7 @@ import sys
 import cv2
 import chess
 
-from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QGridLayout, QPushButton, QLabel,
@@ -39,13 +39,41 @@ class AnalysisWorker(QThread):
             self.failed.emit(str(error))
 
 
+class WatchPollWorker(QThread):
+    detected = Signal(dict)
+    not_found = Signal(str)
+
+    def __init__(self, detector, flipped, turn, exclude_rect, known_bbox):
+        super().__init__()
+        self.detector = detector
+        self.flipped = flipped
+        self.turn = turn
+        self.exclude_rect = exclude_rect
+        self.known_bbox = known_bbox
+
+    def run(self):
+        try:
+            _, image = capture_screen_now(save=False)
+            result = self.detector.detect_position(
+                image,
+                flipped=self.flipped,
+                turn=self.turn,
+                exclude_rect=self.exclude_rect,
+                known_bbox=self.known_bbox,
+            )
+            self.detected.emit(result)
+        except Exception as error:
+            self.not_found.emit(str(error))
+
+
 class ChessAnalyzerApp(QMainWindow):
 
     def __init__(self):
         super().__init__()
 
         self.setWindowTitle("Visual Chess Analyzer")
-        self.setMinimumSize(1080, 760)
+        self.setMinimumSize(780, 580)
+        self.resize(980, 720)
 
         self.board = chess.Board()
         self.detector = BoardDetector()
@@ -55,20 +83,34 @@ class ChessAnalyzerApp(QMainWindow):
         self.best_move_squares = (None, None)
         self.board_flipped = False
         self.grid_buttons = {}
+
         self.worker = None
+        self.pending_analysis = False
+
+        # Live Watch state
+        self.watching = False
+        self.watch_bbox = None
+        self.watch_poll_worker = None
+        self.last_applied_placement = None
+        self.pending_placement = None
+        self.pending_placement_hits = 0
+
+        self.watch_timer = QTimer(self)
+        self.watch_timer.setInterval(500)
+        self.watch_timer.timeout.connect(self._poll_live_board)
 
         self.setStyleSheet("""
             QMainWindow, QWidget {
                 background-color: #171923;
                 color: #f1f5f9;
                 font-family: Segoe UI;
-                font-size: 14px;
+                font-size: 13px;
             }
 
             QPushButton {
                 border: none;
                 border-radius: 5px;
-                padding: 9px 12px;
+                padding: 8px 11px;
             }
 
             QPushButton:disabled {
@@ -80,7 +122,7 @@ class ChessAnalyzerApp(QMainWindow):
                 color: white;
                 border: 1px solid #41485a;
                 border-radius: 6px;
-                padding: 7px 9px;
+                padding: 6px 8px;
             }
 
             QCheckBox {
@@ -97,22 +139,26 @@ class ChessAnalyzerApp(QMainWindow):
         self.setCentralWidget(central)
 
         root = QVBoxLayout(central)
-        root.setContentsMargins(24, 18, 24, 18)
+        root.setContentsMargins(18, 14, 18, 14)
 
         title = QLabel("♟  VISUAL CHESS ANALYZER")
-        title.setStyleSheet("font-size: 26px; font-weight: bold;")
+        title.setStyleSheet("font-size: 22px; font-weight: bold;")
 
-        subtitle = QLabel("Powered by Stockfish Engine & OpenCV Board Detection")
+        subtitle = QLabel("Live Browser Board Watcher & Stockfish Engine")
         subtitle.setStyleSheet("color: #94a3b8;")
 
         root.addWidget(title)
         root.addWidget(subtitle)
-        root.addSpacing(10)
+        root.addSpacing(8)
 
-        # Capture & Detection Bar
-        capture_bar = QHBoxLayout()
+        # Row 1: Action buttons
+        action_bar = QHBoxLayout()
 
-        self.capture_button = QPushButton("CAPTURE SCREEN")
+        self.watch_button = QPushButton("▶  START LIVE WATCH")
+        self.watch_button.setStyleSheet("background-color: #16a34a; font-weight: bold;")
+        self.watch_button.clicked.connect(self.toggle_live_watch)
+
+        self.capture_button = QPushButton("CAPTURE ONCE")
         self.capture_button.setStyleSheet("background-color: #2563eb; font-weight: bold;")
         self.capture_button.clicked.connect(self.capture_and_detect)
 
@@ -124,6 +170,15 @@ class ChessAnalyzerApp(QMainWindow):
         calibrate_button.setStyleSheet("background-color: #4b5563;")
         calibrate_button.clicked.connect(self.calibrate_from_screen)
 
+        action_bar.addWidget(self.watch_button)
+        action_bar.addWidget(self.capture_button)
+        action_bar.addWidget(load_img_button)
+        action_bar.addWidget(calibrate_button)
+        root.addLayout(action_bar)
+
+        # Row 2: Settings
+        settings_bar = QHBoxLayout()
+
         self.orientation_combo = QComboBox()
         self.orientation_combo.addItems(["Playing: White (Bottom)", "Playing: Black (Bottom)"])
         self.orientation_combo.currentIndexChanged.connect(self.on_orientation_changed)
@@ -134,16 +189,18 @@ class ChessAnalyzerApp(QMainWindow):
         self.auto_analyze_checkbox = QCheckBox("Auto-Analyze")
         self.auto_analyze_checkbox.setChecked(True)
 
-        capture_bar.addWidget(self.capture_button)
-        capture_bar.addWidget(load_img_button)
-        capture_bar.addWidget(calibrate_button)
-        capture_bar.addSpacing(8)
-        capture_bar.addWidget(self.orientation_combo)
-        capture_bar.addWidget(self.turn_combo)
-        capture_bar.addWidget(self.auto_analyze_checkbox)
+        self.always_on_top_checkbox = QCheckBox("Always on Top")
+        self.always_on_top_checkbox.toggled.connect(self.toggle_always_on_top)
 
-        root.addLayout(capture_bar)
-        root.addSpacing(12)
+        settings_bar.addWidget(self.orientation_combo)
+        settings_bar.addWidget(self.turn_combo)
+        settings_bar.addSpacing(8)
+        settings_bar.addWidget(self.auto_analyze_checkbox)
+        settings_bar.addWidget(self.always_on_top_checkbox)
+        settings_bar.addStretch()
+        root.addLayout(settings_bar)
+
+        root.addSpacing(10)
 
         content = QHBoxLayout()
         root.addLayout(content)
@@ -157,8 +214,8 @@ class ChessAnalyzerApp(QMainWindow):
         for row in range(8):
             for col in range(8):
                 button = QPushButton()
-                button.setMinimumSize(65, 65)
-                button.setMaximumSize(90, 90)
+                button.setMinimumSize(48, 48)
+                button.setMaximumSize(84, 84)
 
                 button.clicked.connect(
                     lambda checked=False, r=row, c=col: self.cell_clicked(r, c)
@@ -174,14 +231,18 @@ class ChessAnalyzerApp(QMainWindow):
         content.addLayout(panel, 2)
 
         heading = QLabel("POSITION ANALYSIS")
-        heading.setStyleSheet("font-size: 18px; font-weight: bold;")
+        heading.setStyleSheet("font-size: 16px; font-weight: bold;")
         panel.addWidget(heading)
+
+        self.watch_status_label = QLabel("Live Watch: OFF")
+        self.watch_status_label.setStyleSheet("color: #94a3b8; font-size: 13px;")
+        panel.addWidget(self.watch_status_label)
 
         self.status_label = QLabel("White to move")
         self.status_label.setStyleSheet("color: #86efac; font-size: 15px;")
         panel.addWidget(self.status_label)
 
-        panel.addSpacing(12)
+        panel.addSpacing(10)
 
         self.move_label = QLabel("Best Move: —")
         self.move_label.setStyleSheet("font-size: 22px; font-weight: bold; color: #38bdf8;")
@@ -193,7 +254,7 @@ class ChessAnalyzerApp(QMainWindow):
         panel.addWidget(self.eval_label)
         panel.addWidget(self.depth_label)
 
-        panel.addSpacing(12)
+        panel.addSpacing(10)
 
         self.analysis_output = QTextEdit()
         self.analysis_output.setReadOnly(True)
@@ -204,11 +265,11 @@ class ChessAnalyzerApp(QMainWindow):
 
         self.history_output = QTextEdit()
         self.history_output.setReadOnly(True)
-        self.history_output.setMaximumHeight(120)
+        self.history_output.setMaximumHeight(110)
         panel.addWidget(self.history_output)
 
         # Controls
-        root.addSpacing(12)
+        root.addSpacing(10)
 
         controls = QHBoxLayout()
 
@@ -248,6 +309,181 @@ class ChessAnalyzerApp(QMainWindow):
         tpl_status = "Templates loaded" if self.detector.has_templates() else "Not calibrated — click CALIBRATE on a starting board"
         self.statusBar().showMessage(f"Ready | {tpl_status}")
 
+    def toggle_always_on_top(self, checked):
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
+        if was_visible:
+            self.show()
+
+    def _get_self_exclude_rect(self):
+        """
+        Return this window's bounding box in physical screen pixels so
+        Live Watch ignores our own PySide6 chessboard.
+        """
+        geom = self.frameGeometry()
+        dpr = self.devicePixelRatioF()
+        return (
+            int(geom.x() * dpr),
+            int(geom.y() * dpr),
+            int(geom.width() * dpr),
+            int(geom.height() * dpr),
+        )
+
+    def toggle_live_watch(self):
+        if self.watching:
+            self.stop_live_watch()
+        else:
+            self.start_live_watch()
+
+    def start_live_watch(self):
+        if not self.detector.has_templates():
+            QMessageBox.information(
+                self,
+                "Calibration Needed",
+                "No piece templates found yet. Open a starting-position board and click 'CALIBRATE (START POS)' first."
+            )
+            return
+
+        self.watching = True
+        self.watch_bbox = None
+        self.last_applied_placement = None
+        self.pending_placement = None
+        self.pending_placement_hits = 0
+
+        self.watch_button.setText("■  STOP LIVE WATCH")
+        self.watch_button.setStyleSheet("background-color: #dc2626; font-weight: bold;")
+        self.watch_status_label.setText("Live Watch: SCANNING Chrome...")
+        self.watch_status_label.setStyleSheet("color: #facc15; font-size: 13px; font-weight: bold;")
+        self.statusBar().showMessage("Live Watch active — keep Chess.com visible alongside this window")
+
+        self.watch_timer.start()
+        self._poll_live_board()
+
+    def stop_live_watch(self):
+        self.watching = False
+        self.watch_timer.stop()
+        self.watch_bbox = None
+
+        self.watch_button.setText("▶  START LIVE WATCH")
+        self.watch_button.setStyleSheet("background-color: #16a34a; font-weight: bold;")
+        self.watch_status_label.setText("Live Watch: OFF")
+        self.watch_status_label.setStyleSheet("color: #94a3b8; font-size: 13px;")
+        self.statusBar().showMessage("Live Watch stopped")
+
+    def _poll_live_board(self):
+        if not self.watching:
+            return
+        if self.watch_poll_worker is not None and self.watch_poll_worker.isRunning():
+            return
+
+        flipped = (self.orientation_combo.currentIndex() == 1)
+        turn = "w" if self.turn_combo.currentIndex() == 0 else "b"
+        exclude_rect = self._get_self_exclude_rect()
+
+        self.watch_poll_worker = WatchPollWorker(
+            self.detector,
+            flipped=flipped,
+            turn=turn,
+            exclude_rect=exclude_rect,
+            known_bbox=self.watch_bbox,
+        )
+        self.watch_poll_worker.detected.connect(self._on_watch_detected)
+        self.watch_poll_worker.not_found.connect(self._on_watch_not_found)
+        self.watch_poll_worker.start()
+
+    def _on_watch_not_found(self, _error):
+        if not self.watching:
+            return
+        self.watch_bbox = None
+        self.watch_status_label.setText("Live Watch: Waiting for chessboard on screen...")
+        self.watch_status_label.setStyleSheet("color: #facc15; font-size: 13px;")
+
+    def _on_watch_detected(self, result):
+        if not self.watching:
+            return
+
+        bbox = result["bbox"]
+        placement = result["placement"]
+        conf = result["confidence"]
+        self.watch_bbox = bbox
+
+        self.watch_status_label.setText(
+            f"Live Watch: LOCKED ({bbox[2]}×{bbox[3]}px | {conf:.0%})"
+        )
+        self.watch_status_label.setStyleSheet("color: #4ade80; font-size: 13px; font-weight: bold;")
+
+        if placement == self.last_applied_placement:
+            self.pending_placement = None
+            self.pending_placement_hits = 0
+            return
+
+        # Debounce: require 2 consecutive matching frames so mid-drag pieces are ignored
+        if placement == self.pending_placement:
+            self.pending_placement_hits += 1
+        else:
+            self.pending_placement = placement
+            self.pending_placement_hits = 1
+
+        if self.pending_placement_hits < 2 and self.last_applied_placement is not None:
+            return
+
+        self.last_applied_placement = placement
+        self.pending_placement = None
+        self.pending_placement_hits = 0
+
+        self._apply_live_position(result)
+
+    def _find_matching_legal_move(self, target_placement):
+        """
+        Check if a single legal move from the current board produces target_placement.
+        Checks current side-to-move first, then opposite side as fallback.
+        """
+        for flip_turn in (False, True):
+            test_board = self.board.copy()
+            if flip_turn:
+                test_board.turn = not test_board.turn
+            for move in test_board.legal_moves:
+                test_board.push(move)
+                if test_board.board_fen() == target_placement:
+                    return flip_turn, move
+                test_board.pop()
+        return None
+
+    def _apply_live_position(self, result):
+        placement = result["placement"]
+        fen = result["fen"]
+        conf = result["confidence"]
+
+        matched = self._find_matching_legal_move(placement)
+        if matched is not None:
+            flip_turn, move = matched
+            if flip_turn:
+                self.board.turn = not self.board.turn
+            self.history.append(self.board.copy())
+            self.board.push(move)
+            # Keep turn dropdown synced with the inferred turn
+            self.turn_combo.setCurrentIndex(0 if self.board.turn == chess.WHITE else 1)
+        else:
+            try:
+                new_board = chess.Board(fen)
+                self.board = new_board
+                self.history.clear()
+            except Exception:
+                return
+
+        self.selected_square = None
+        self.legal_targets = []
+        self.best_move_squares = (None, None)
+        self.refresh_board()
+
+        self.statusBar().showMessage(
+            f"Live Watch updated board (confidence: {conf:.1%})"
+        )
+
+        if self.auto_analyze_checkbox.isChecked() and not self.board.is_game_over():
+            if self.board.is_valid():
+                self.analyze()
+
     def _square_for_cell(self, row, col):
         if self.board_flipped:
             return chess.square(7 - col, row)
@@ -255,6 +491,7 @@ class ChessAnalyzerApp(QMainWindow):
 
     def on_orientation_changed(self, index):
         self.board_flipped = (index == 1)
+        self.last_applied_placement = None
         self.refresh_board()
 
     def refresh_board(self):
@@ -288,7 +525,7 @@ class ChessAnalyzerApp(QMainWindow):
                     background-color: {background};
                     color: {color};
                     font-family: Segoe UI Symbol;
-                    font-size: 42px;
+                    font-size: 36px;
                     border-radius: 0px;
                     padding: 0px;
                 }}
@@ -407,6 +644,7 @@ class ChessAnalyzerApp(QMainWindow):
         self.selected_square = None
         self.legal_targets = []
         self.best_move_squares = (None, None)
+        self.last_applied_placement = None
 
         self.move_label.setText("Best Move: —")
         self.eval_label.setText("Evaluation: —")
@@ -442,6 +680,7 @@ class ChessAnalyzerApp(QMainWindow):
 
             new_board = chess.Board(fen)
             self.board = new_board
+            self.last_applied_placement = result["placement"]
             self.history.clear()
             self.selected_square = None
             self.legal_targets = []
@@ -504,6 +743,8 @@ class ChessAnalyzerApp(QMainWindow):
         self._apply_detected_image(image, source_label=filepath)
 
     def calibrate_from_screen(self):
+        if self.watching:
+            self.stop_live_watch()
         self.statusBar().showMessage("Minimizing to capture starting position for calibration...")
         self.showMinimized()
         QTimer.singleShot(350, self._finish_calibration)
@@ -525,31 +766,36 @@ class ChessAnalyzerApp(QMainWindow):
                 "Calibration Successful",
                 f"Piece templates saved!\nDetected board: {bbox[2]}x{bbox[3]} px ({side_text})."
             )
-            self.statusBar().showMessage("Calibration complete — ready to capture")
+            self.statusBar().showMessage("Calibration complete — ready to watch")
         except Exception as error:
             QMessageBox.warning(self, "Calibration Failed", str(error))
             self.statusBar().showMessage("Calibration failed")
 
     def analyze(self):
         if self.board.is_game_over():
-            QMessageBox.information(
-                self,
-                "Game Finished",
-                "This position is already finished."
-            )
+            if not self.watching:
+                QMessageBox.information(
+                    self,
+                    "Game Finished",
+                    "This position is already finished."
+                )
             return
 
         if not self.board.is_valid():
-            QMessageBox.warning(
-                self,
-                "Invalid Position",
-                "The current board is not a valid chess position. Check that both kings are present and side-to-move is correct."
-            )
+            if not self.watching:
+                QMessageBox.warning(
+                    self,
+                    "Invalid Position",
+                    "The current board is not a valid chess position. Check that both kings are present and side-to-move is correct."
+                )
             return
 
         if self.worker is not None and self.worker.isRunning():
+            # Queue a fresh analysis as soon as the current one finishes
+            self.pending_analysis = True
             return
 
+        self.pending_analysis = False
         self.analyze_button.setEnabled(False)
         self.move_label.setText("Best Move: Calculating...")
         self.statusBar().showMessage("Stockfish is analyzing...")
@@ -581,10 +827,19 @@ class ChessAnalyzerApp(QMainWindow):
         self.analyze_button.setEnabled(True)
         self.statusBar().showMessage("Analysis completed")
 
+        if self.pending_analysis:
+            self.pending_analysis = False
+            self.analyze()
+
     def analysis_failed(self, error):
         self.analyze_button.setEnabled(True)
-        QMessageBox.critical(self, "Engine Error", error)
-        self.statusBar().showMessage("Analysis failed")
+        if not self.watching:
+            QMessageBox.critical(self, "Engine Error", error)
+        self.statusBar().showMessage(f"Analysis failed: {error}")
+
+    def closeEvent(self, event):
+        self.stop_live_watch()
+        super().closeEvent(event)
 
 
 if __name__ == "__main__":

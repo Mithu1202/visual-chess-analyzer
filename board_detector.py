@@ -232,18 +232,30 @@ def _refine_board_bbox(image, x, y, size):
     return best_box
 
 
-def detect_board_bbox(image):
+def detect_board_bbox(image, exclude_rect=None):
     """
     Automatically locate an 8x8 chessboard in a BGR screenshot.
+    If exclude_rect=(x, y, w, h) is provided, that region is masked out so
+    the detector ignores our own application window.
     Returns (x, y, size, size) or None if no board is found.
     """
     if image is None or image.size == 0:
         return None
 
     h, w = image.shape[:2]
+    work_img = image
+    if exclude_rect is not None:
+        ex, ey, ew, eh = exclude_rect
+        x1 = max(0, int(ex))
+        y1 = max(0, int(ey))
+        x2 = min(w, int(ex + ew))
+        y2 = min(h, int(ey + eh))
+        if x2 > x1 and y2 > y1:
+            work_img = image.copy()
+            work_img[y1:y2, x1:x2] = 0
 
     # Compute color-channel max gradient (works on any board theme)
-    img16 = image.astype(np.int16)
+    img16 = work_img.astype(np.int16)
     dx = np.max(np.abs(np.diff(img16, axis=1)), axis=2)
     dy = np.max(np.abs(np.diff(img16, axis=0)), axis=2)
 
@@ -275,7 +287,7 @@ def detect_board_bbox(image):
             if abs(sq_y - sq_x) > 4:
                 continue
             size = int(round(((sq_y + sq_x) * 0.5) * 8))
-            cb_score = _checkerboard_score(image, x0, y0, size)
+            cb_score = _checkerboard_score(work_img, x0, y0, size)
             if cb_score > best_score:
                 best_score = cb_score
                 best_bbox = (x0, y0, size)
@@ -284,8 +296,8 @@ def detect_board_bbox(image):
         return None
 
     # Refine bounding box to pixel-accurate grid alignment
-    rx, ry, rsize = _refine_board_bbox(image, *best_bbox)
-    if _checkerboard_score(image, rx, ry, rsize) >= best_score * 0.85:
+    rx, ry, rsize = _refine_board_bbox(work_img, *best_bbox)
+    if _checkerboard_score(work_img, rx, ry, rsize) >= best_score * 0.85:
         return (rx, ry, rsize, rsize)
     return (best_bbox[0], best_bbox[1], best_bbox[2], best_bbox[2])
 
@@ -507,14 +519,16 @@ class BoardDetector:
 
         return best_symbol or ".", best_score
 
-    def detect_position(self, image, flipped=False, turn="w"):
+    def detect_position(self, image, flipped=False, turn="w", exclude_rect=None, known_bbox=None):
         """
         Detect the chessboard and classify all 64 squares from a BGR screenshot.
         Args:
             image: BGR numpy array of the full screen (or cropped board).
             flipped: True if Black is at the bottom of the board, False if White is at the bottom.
             turn: 'w' or 'b' for the side to move in the resulting FEN.
-        Returns dict with keys: fen, bbox, grid, confidence, board_crop
+            exclude_rect: Optional (x, y, w, h) region to ignore (e.g., our own app window).
+            known_bbox: Optional cached (x, y, w, h) board region for fast live polling.
+        Returns dict with keys: fen, placement, bbox, grid, confidence, board_crop
         """
         if not self.has_templates():
             raise RuntimeError(
@@ -522,7 +536,15 @@ class BoardDetector:
                 "Please run calibration on a starting-position board first."
             )
 
-        bbox = detect_board_bbox(image)
+        bbox = None
+        if known_bbox is not None:
+            kx, ky, kw, kh = known_bbox
+            if kw == kh and _checkerboard_score(image, kx, ky, kw) >= 3.0:
+                bbox = known_bbox
+
+        if bbox is None:
+            bbox = detect_board_bbox(image, exclude_rect=exclude_rect)
+
         if bbox is None:
             raise ValueError("Could not detect an 8x8 chessboard in the image.")
 
@@ -548,10 +570,12 @@ class BoardDetector:
             std_grid = visual_grid
 
         fen = self._grid_to_fen(std_grid, turn=turn)
+        placement = fen.split(" ")[0]
         avg_conf = float(np.mean(confidences)) if confidences else 1.0
 
         return {
             "fen": fen,
+            "placement": placement,
             "bbox": bbox,
             "grid": std_grid,
             "confidence": avg_conf,
