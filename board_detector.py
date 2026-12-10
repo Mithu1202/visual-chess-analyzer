@@ -70,6 +70,9 @@ def _find_1d_grid_candidates(edge_map, axis, min_square=28, max_square=180):
             offset = k * sq
             internal_sum += norm[offset : offset + max_start]
 
+        # Include outer board edges (k=0 and k=8) so we prefer the full 9-line span
+        outer_sum = 0.5 * (norm[0:max_start] + norm[board_span : board_span + max_start])
+
         # Penalize mid-square edges (offsets 0.5, 1.5, ..., 7.5) so we lock onto true grid lines
         mid_sum = np.zeros(max_start, dtype=np.float32)
         half = sq // 2
@@ -77,7 +80,7 @@ def _find_1d_grid_candidates(edge_map, axis, min_square=28, max_square=180):
             offset = k * sq + half
             mid_sum += norm[offset : offset + max_start]
 
-        score_arr = internal_sum - 0.5 * mid_sum
+        score_arr = internal_sum + outer_sum - 0.5 * mid_sum
         best_start = int(np.argmax(score_arr))
         best_score = float(score_arr[best_start])
         candidates.append((best_start, sq, best_score))
@@ -115,6 +118,7 @@ def _checkerboard_score(image, x, y, size):
     crop = image[y : y + size, x : x + size]
     sq_f = size / 8.0
 
+    bg_grid = np.zeros((8, 8, 3), dtype=np.float32)
     even_colors = []
     odd_colors = []
     for r in range(8):
@@ -125,6 +129,7 @@ def _checkerboard_score(image, x, y, size):
             x2 = int(round((c + 1) * sq_f))
             sq = crop[y1:y2, x1:x2]
             bg = _square_background_bgr(sq)
+            bg_grid[r, c] = bg
             if (r + c) % 2 == 0:
                 even_colors.append(bg)
             else:
@@ -141,13 +146,33 @@ def _checkerboard_score(image, x, y, size):
     if between_dist < 20.0:
         return -1.0
 
-    # Consistency within each parity (use 75th percentile so 2 highlighted last-move squares don't ruin score)
+    # Per-square color deviation from its expected parity color
+    err_grid = np.zeros((8, 8), dtype=np.float32)
+    for r in range(8):
+        for c in range(8):
+            target = even_med if (r + c) % 2 == 0 else odd_med
+            err_grid[r, c] = float(np.linalg.norm(bg_grid[r, c] - target))
+
+    # Ensure all 4 outer edges belong to the checkerboard (prevents 1-row/1-col shifts)
+    tol = max(24.0, between_dist * 0.35)
+    matched = err_grid <= tol
+    if (
+        int(matched[0, :].sum()) < 6
+        or int(matched[7, :].sum()) < 6
+        or int(matched[:, 0].sum()) < 6
+        or int(matched[:, 7].sum()) < 6
+        or int(matched.sum()) < 58
+    ):
+        return -1.0
+
+    # Consistency within each parity (90th percentile tolerates 2-3 highlighted move squares)
     even_err = np.linalg.norm(even_arr - even_med, axis=1)
     odd_err = np.linalg.norm(odd_arr - odd_med, axis=1)
-    within_err = float(np.percentile(even_err, 80) + np.percentile(odd_err, 80)) * 0.5
+    within_err = float(np.percentile(even_err, 90) + np.percentile(odd_err, 90)) * 0.5
 
-    # Ratio of between-class contrast to within-class noise
-    return between_dist / (within_err + 4.0)
+    # Ratio of between-class contrast to within-class noise, weighted by clean square coverage
+    match_weight = (float(matched.sum()) / 64.0) ** 2
+    return (between_dist / (within_err + 4.0)) * match_weight
 
 
 def _refine_board_bbox(image, x, y, size):
@@ -280,17 +305,30 @@ def detect_board_bbox(image, exclude_rect=None):
 
     best_score = 0.0
     best_bbox = None
+    tested = set()
 
     # Pair top horizontal & vertical candidates that have matching square sizes
-    for y0, sq_y, _ in y_cands[:25]:
-        for x0, sq_x, _ in x_cands[:25]:
+    for yi, (y0, sq_y, _) in enumerate(y_cands[:25]):
+        for xi, (x0, sq_x, _) in enumerate(x_cands[:25]):
             if abs(sq_y - sq_x) > 4:
                 continue
-            size = int(round(((sq_y + sq_x) * 0.5) * 8))
-            cb_score = _checkerboard_score(work_img, x0, y0, size)
-            if cb_score > best_score:
-                best_score = cb_score
-                best_bbox = (x0, y0, size)
+            sq_avg = (sq_y + sq_x) * 0.5
+            size = int(round(sq_avg * 8))
+            step = int(round(sq_avg))
+            # Check +/-1 square shifts on top pairs in case a 1D peak latched onto a strong outer border
+            shifts = (0, -1, 1) if (yi < 12 and xi < 12) else (0,)
+            for dy_sq in shifts:
+                cy = y0 + dy_sq * step
+                for dx_sq in shifts:
+                    cx = x0 + dx_sq * step
+                    key = (cx, cy, size)
+                    if key in tested:
+                        continue
+                    tested.add(key)
+                    cb_score = _checkerboard_score(work_img, cx, cy, size)
+                    if cb_score > best_score:
+                        best_score = cb_score
+                        best_bbox = (cx, cy, size)
 
     if best_bbox is None or best_score < 3.0:
         return None
@@ -539,7 +577,12 @@ class BoardDetector:
         bbox = None
         if known_bbox is not None:
             kx, ky, kw, kh = known_bbox
-            if kw == kh and _checkerboard_score(image, kx, ky, kw) >= 3.0:
+            overlaps_excluded = False
+            if exclude_rect is not None:
+                ex, ey, ew, eh = exclude_rect
+                if kx < ex + ew and kx + kw > ex and ky < ey + eh and ky + kh > ey:
+                    overlaps_excluded = True
+            if not overlaps_excluded and kw == kh and _checkerboard_score(image, kx, ky, kw) >= 3.0:
                 bbox = known_bbox
 
         if bbox is None:

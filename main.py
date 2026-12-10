@@ -11,8 +11,44 @@ from PySide6.QtWidgets import (
 )
 
 from chess_analyzer import analyze_position
-from screen_capture import capture_screen_now
-from board_detector import BoardDetector
+from screen_capture import (
+    capture_all_monitors,
+    capture_monitor,
+    capture_window_bgr,
+    find_browser_windows,
+    get_window_physical_rect,
+    save_capture_image,
+)
+from board_detector import BoardDetector, detect_board_bbox
+
+
+def _local_exclude_rect(global_rect, monitor_info):
+    """Translate a global physical-pixel rect into a monitor's local image coordinates."""
+    if global_rect is None:
+        return None
+    gx, gy, gw, gh = global_rect
+    lx1 = max(0, gx - monitor_info["left"])
+    ly1 = max(0, gy - monitor_info["top"])
+    lx2 = min(monitor_info["width"], gx + gw - monitor_info["left"])
+    ly2 = min(monitor_info["height"], gy + gh - monitor_info["top"])
+    if lx2 <= lx1 or ly2 <= ly1:
+        return None
+    return (lx1, ly1, lx2 - lx1, ly2 - ly1)
+
+
+def _friendly_browser_label(title):
+    lower = title.lower()
+    if "chrome" in lower:
+        return "Chrome"
+    if "edge" in lower:
+        return "Edge"
+    if "firefox" in lower:
+        return "Firefox"
+    if "brave" in lower:
+        return "Brave"
+    if "opera" in lower:
+        return "Opera"
+    return "Browser"
 
 
 PIECES = {
@@ -43,25 +79,79 @@ class WatchPollWorker(QThread):
     detected = Signal(dict)
     not_found = Signal(str)
 
-    def __init__(self, detector, flipped, turn, exclude_rect, known_bbox):
+    def __init__(self, detector, flipped, turn, exclude_rect, self_hwnd, known_source, known_bbox):
         super().__init__()
         self.detector = detector
         self.flipped = flipped
         self.turn = turn
         self.exclude_rect = exclude_rect
+        self.self_hwnd = self_hwnd
+        self.known_source = known_source
         self.known_bbox = known_bbox
 
-    def run(self):
+    def _try_detect(self, image, exclude_rect=None, known_bbox=None):
         try:
-            _, image = capture_screen_now(save=False)
-            result = self.detector.detect_position(
+            return self.detector.detect_position(
                 image,
                 flipped=self.flipped,
                 turn=self.turn,
-                exclude_rect=self.exclude_rect,
-                known_bbox=self.known_bbox,
+                exclude_rect=exclude_rect,
+                known_bbox=known_bbox,
             )
-            self.detected.emit(result)
+        except Exception:
+            return None
+
+    def run(self):
+        try:
+            # Fast path: re-poll the previously locked monitor or browser window first
+            if self.known_source is not None:
+                kind = self.known_source[0]
+                if kind == "monitor":
+                    mon_idx = self.known_source[1]
+                    mon_info, img = capture_monitor(monitor_index=mon_idx)
+                    local_excl = _local_exclude_rect(self.exclude_rect, mon_info)
+                    result = self._try_detect(img, exclude_rect=local_excl, known_bbox=self.known_bbox)
+                    if result is not None:
+                        result["source"] = ("monitor", mon_idx)
+                        result["source_label"] = f"Monitor {mon_idx}"
+                        self.detected.emit(result)
+                        return
+                elif kind == "window":
+                    hwnd = self.known_source[1]
+                    label = self.known_source[2]
+                    win_img = capture_window_bgr(hwnd)
+                    if win_img is not None:
+                        result = self._try_detect(win_img, exclude_rect=None, known_bbox=self.known_bbox)
+                        if result is not None:
+                            result["source"] = ("window", hwnd, label)
+                            result["source_label"] = label
+                            self.detected.emit(result)
+                            return
+
+            # Pass 1: Scan all physical monitors (primary first)
+            for mon in capture_all_monitors():
+                local_excl = _local_exclude_rect(self.exclude_rect, mon)
+                result = self._try_detect(mon["image"], exclude_rect=local_excl, known_bbox=None)
+                if result is not None:
+                    result["source"] = ("monitor", mon["index"])
+                    result["source_label"] = f"Monitor {mon['index']}"
+                    self.detected.emit(result)
+                    return
+
+            # Pass 2: Fallback to direct browser window capture (works even when covered!)
+            for win in find_browser_windows(exclude_hwnd=self.self_hwnd):
+                win_img = capture_window_bgr(win["hwnd"])
+                if win_img is None:
+                    continue
+                result = self._try_detect(win_img, exclude_rect=None, known_bbox=None)
+                if result is not None:
+                    label = _friendly_browser_label(win["title"])
+                    result["source"] = ("window", win["hwnd"], label)
+                    result["source_label"] = label
+                    self.detected.emit(result)
+                    return
+
+            self.not_found.emit("No chessboard found on any monitor or open browser window.")
         except Exception as error:
             self.not_found.emit(str(error))
 
@@ -89,6 +179,7 @@ class ChessAnalyzerApp(QMainWindow):
 
         # Live Watch state
         self.watching = False
+        self.watch_source = None
         self.watch_bbox = None
         self.watch_poll_worker = None
         self.last_applied_placement = None
@@ -317,9 +408,12 @@ class ChessAnalyzerApp(QMainWindow):
 
     def _get_self_exclude_rect(self):
         """
-        Return this window's bounding box in physical screen pixels so
-        Live Watch ignores our own PySide6 chessboard.
+        Return this window's bounding box in physical virtual-desktop screen pixels
+        so Live Watch ignores our own PySide6 chessboard across all monitors.
         """
+        phys_rect = get_window_physical_rect(int(self.winId()))
+        if phys_rect is not None:
+            return phys_rect
         geom = self.frameGeometry()
         dpr = self.devicePixelRatioF()
         return (
@@ -345,6 +439,7 @@ class ChessAnalyzerApp(QMainWindow):
             return
 
         self.watching = True
+        self.watch_source = None
         self.watch_bbox = None
         self.last_applied_placement = None
         self.pending_placement = None
@@ -352,9 +447,11 @@ class ChessAnalyzerApp(QMainWindow):
 
         self.watch_button.setText("■  STOP LIVE WATCH")
         self.watch_button.setStyleSheet("background-color: #dc2626; font-weight: bold;")
-        self.watch_status_label.setText("Live Watch: SCANNING Chrome...")
+        self.watch_status_label.setText("Live Watch: SCANNING monitors & Chrome...")
         self.watch_status_label.setStyleSheet("color: #facc15; font-size: 13px; font-weight: bold;")
-        self.statusBar().showMessage("Live Watch active — keep Chess.com visible alongside this window")
+        self.statusBar().showMessage(
+            "Live Watch active — scanning all monitors & browser windows (keep Chrome unminimized)"
+        )
 
         self.watch_timer.start()
         self._poll_live_board()
@@ -362,6 +459,7 @@ class ChessAnalyzerApp(QMainWindow):
     def stop_live_watch(self):
         self.watching = False
         self.watch_timer.stop()
+        self.watch_source = None
         self.watch_bbox = None
 
         self.watch_button.setText("▶  START LIVE WATCH")
@@ -379,12 +477,15 @@ class ChessAnalyzerApp(QMainWindow):
         flipped = (self.orientation_combo.currentIndex() == 1)
         turn = "w" if self.turn_combo.currentIndex() == 0 else "b"
         exclude_rect = self._get_self_exclude_rect()
+        self_hwnd = int(self.winId())
 
         self.watch_poll_worker = WatchPollWorker(
             self.detector,
             flipped=flipped,
             turn=turn,
             exclude_rect=exclude_rect,
+            self_hwnd=self_hwnd,
+            known_source=self.watch_source,
             known_bbox=self.watch_bbox,
         )
         self.watch_poll_worker.detected.connect(self._on_watch_detected)
@@ -394,8 +495,9 @@ class ChessAnalyzerApp(QMainWindow):
     def _on_watch_not_found(self, _error):
         if not self.watching:
             return
+        self.watch_source = None
         self.watch_bbox = None
-        self.watch_status_label.setText("Live Watch: Waiting for chessboard on screen...")
+        self.watch_status_label.setText("Live Watch: Waiting for chessboard (keep Chrome open)...")
         self.watch_status_label.setStyleSheet("color: #facc15; font-size: 13px;")
 
     def _on_watch_detected(self, result):
@@ -405,10 +507,12 @@ class ChessAnalyzerApp(QMainWindow):
         bbox = result["bbox"]
         placement = result["placement"]
         conf = result["confidence"]
+        source_label = result.get("source_label", "Screen")
+        self.watch_source = result.get("source")
         self.watch_bbox = bbox
 
         self.watch_status_label.setText(
-            f"Live Watch: LOCKED ({bbox[2]}×{bbox[3]}px | {conf:.0%})"
+            f"Live Watch: LOCKED [{source_label}] ({bbox[2]}×{bbox[3]}px | {conf:.0%})"
         )
         self.watch_status_label.setStyleSheet("color: #4ade80; font-size: 13px; font-weight: bold;")
 
@@ -715,15 +819,44 @@ class ChessAnalyzerApp(QMainWindow):
         self.showMinimized()
         QTimer.singleShot(350, self._finish_screen_capture)
 
+    def _capture_best_board_image(self, save=False):
+        """
+        Scan all physical monitors and open browser windows to find an image
+        containing a chessboard. Returns (bgr_image_or_None, source_label).
+        """
+        monitors = capture_all_monitors()
+        for mon in monitors:
+            if detect_board_bbox(mon["image"]) is not None:
+                if save:
+                    save_capture_image(mon["image"])
+                return mon["image"], f"Monitor {mon['index']}"
+
+        self_hwnd = int(self.winId())
+        for win in find_browser_windows(exclude_hwnd=self_hwnd):
+            win_img = capture_window_bgr(win["hwnd"])
+            if win_img is not None and detect_board_bbox(win_img) is not None:
+                if save:
+                    save_capture_image(win_img)
+                return win_img, _friendly_browser_label(win["title"])
+
+        if monitors:
+            if save:
+                save_capture_image(monitors[0]["image"])
+            return monitors[0]["image"], f"Monitor {monitors[0]['index']}"
+        return None, "screen"
+
     def _finish_screen_capture(self):
         try:
-            _, image = capture_screen_now(save=True)
+            image, source_label = self._capture_best_board_image(save=True)
         finally:
             self.showNormal()
             self.raise_()
             self.activateWindow()
 
-        self._apply_detected_image(image, source_label="screen capture")
+        if image is None:
+            QMessageBox.warning(self, "Capture Failed", "Could not capture any monitor or browser window.")
+            return
+        self._apply_detected_image(image, source_label=source_label)
 
     def load_image_and_detect(self):
         filepath, _ = QFileDialog.getOpenFileName(
@@ -751,20 +884,22 @@ class ChessAnalyzerApp(QMainWindow):
 
     def _finish_calibration(self):
         try:
-            _, image = capture_screen_now(save=False)
+            image, source_label = self._capture_best_board_image(save=False)
         finally:
             self.showNormal()
             self.raise_()
             self.activateWindow()
 
         try:
+            if image is None:
+                raise ValueError("Could not capture any monitor or browser window.")
             bbox, detected_flipped = self.detector.calibrate_from_starting_position(image)
             self.orientation_combo.setCurrentIndex(1 if detected_flipped else 0)
             side_text = "Black at bottom" if detected_flipped else "White at bottom"
             QMessageBox.information(
                 self,
                 "Calibration Successful",
-                f"Piece templates saved!\nDetected board: {bbox[2]}x{bbox[3]} px ({side_text})."
+                f"Piece templates saved from {source_label}!\nDetected board: {bbox[2]}x{bbox[3]} px ({side_text})."
             )
             self.statusBar().showMessage("Calibration complete — ready to watch")
         except Exception as error:
