@@ -1,0 +1,9 @@
+
+python-chess
+stockfish
+mss
+opencv-python
+numpy
+Pillow
+PySide6
+Python

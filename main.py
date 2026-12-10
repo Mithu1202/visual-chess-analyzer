@@ -1,0 +1,594 @@
+import sys
+import cv2
+import chess
+
+from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout,
+    QHBoxLayout, QGridLayout, QPushButton, QLabel,
+    QTextEdit, QLineEdit, QMessageBox, QInputDialog,
+    QFrame, QComboBox, QCheckBox, QFileDialog
+)
+
+from chess_analyzer import analyze_position
+from screen_capture import capture_screen_now
+from board_detector import BoardDetector
+
+
+PIECES = {
+    "K": "♔", "Q": "♕", "R": "♖",
+    "B": "♗", "N": "♘", "P": "♙",
+    "k": "♚", "q": "♛", "r": "♜",
+    "b": "♝", "n": "♞", "p": "♟"
+}
+
+
+class AnalysisWorker(QThread):
+    finished_analysis = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, fen):
+        super().__init__()
+        self.fen = fen
+
+    def run(self):
+        try:
+            result = analyze_position(self.fen, depth=15)
+            self.finished_analysis.emit(result)
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class ChessAnalyzerApp(QMainWindow):
+
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle("Visual Chess Analyzer")
+        self.setMinimumSize(1080, 760)
+
+        self.board = chess.Board()
+        self.detector = BoardDetector()
+        self.history = []
+        self.selected_square = None
+        self.legal_targets = []
+        self.best_move_squares = (None, None)
+        self.board_flipped = False
+        self.grid_buttons = {}
+        self.worker = None
+
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background-color: #171923;
+                color: #f1f5f9;
+                font-family: Segoe UI;
+                font-size: 14px;
+            }
+
+            QPushButton {
+                border: none;
+                border-radius: 5px;
+                padding: 9px 12px;
+            }
+
+            QPushButton:disabled {
+                color: #777777;
+            }
+
+            QLineEdit, QTextEdit, QComboBox {
+                background-color: #252a38;
+                color: white;
+                border: 1px solid #41485a;
+                border-radius: 6px;
+                padding: 7px 9px;
+            }
+
+            QCheckBox {
+                spacing: 6px;
+                color: #e2e8f0;
+            }
+        """)
+
+        self.build_ui()
+        self.refresh_board()
+
+    def build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+
+        root = QVBoxLayout(central)
+        root.setContentsMargins(24, 18, 24, 18)
+
+        title = QLabel("♟  VISUAL CHESS ANALYZER")
+        title.setStyleSheet("font-size: 26px; font-weight: bold;")
+
+        subtitle = QLabel("Powered by Stockfish Engine & OpenCV Board Detection")
+        subtitle.setStyleSheet("color: #94a3b8;")
+
+        root.addWidget(title)
+        root.addWidget(subtitle)
+        root.addSpacing(10)
+
+        # Capture & Detection Bar
+        capture_bar = QHBoxLayout()
+
+        self.capture_button = QPushButton("CAPTURE SCREEN")
+        self.capture_button.setStyleSheet("background-color: #2563eb; font-weight: bold;")
+        self.capture_button.clicked.connect(self.capture_and_detect)
+
+        load_img_button = QPushButton("LOAD IMAGE")
+        load_img_button.setStyleSheet("background-color: #374151;")
+        load_img_button.clicked.connect(self.load_image_and_detect)
+
+        calibrate_button = QPushButton("CALIBRATE (START POS)")
+        calibrate_button.setStyleSheet("background-color: #4b5563;")
+        calibrate_button.clicked.connect(self.calibrate_from_screen)
+
+        self.orientation_combo = QComboBox()
+        self.orientation_combo.addItems(["Playing: White (Bottom)", "Playing: Black (Bottom)"])
+        self.orientation_combo.currentIndexChanged.connect(self.on_orientation_changed)
+
+        self.turn_combo = QComboBox()
+        self.turn_combo.addItems(["Turn: White", "Turn: Black"])
+
+        self.auto_analyze_checkbox = QCheckBox("Auto-Analyze")
+        self.auto_analyze_checkbox.setChecked(True)
+
+        capture_bar.addWidget(self.capture_button)
+        capture_bar.addWidget(load_img_button)
+        capture_bar.addWidget(calibrate_button)
+        capture_bar.addSpacing(8)
+        capture_bar.addWidget(self.orientation_combo)
+        capture_bar.addWidget(self.turn_combo)
+        capture_bar.addWidget(self.auto_analyze_checkbox)
+
+        root.addLayout(capture_bar)
+        root.addSpacing(12)
+
+        content = QHBoxLayout()
+        root.addLayout(content)
+
+        # Chessboard
+        board_frame = QFrame()
+        board_layout = QGridLayout(board_frame)
+        board_layout.setSpacing(1)
+        board_layout.setContentsMargins(0, 0, 0, 0)
+
+        for row in range(8):
+            for col in range(8):
+                button = QPushButton()
+                button.setMinimumSize(65, 65)
+                button.setMaximumSize(90, 90)
+
+                button.clicked.connect(
+                    lambda checked=False, r=row, c=col: self.cell_clicked(r, c)
+                )
+
+                board_layout.addWidget(button, row, col)
+                self.grid_buttons[(row, col)] = button
+
+        content.addWidget(board_frame, 3)
+
+        # Analysis panel
+        panel = QVBoxLayout()
+        content.addLayout(panel, 2)
+
+        heading = QLabel("POSITION ANALYSIS")
+        heading.setStyleSheet("font-size: 18px; font-weight: bold;")
+        panel.addWidget(heading)
+
+        self.status_label = QLabel("White to move")
+        self.status_label.setStyleSheet("color: #86efac; font-size: 15px;")
+        panel.addWidget(self.status_label)
+
+        panel.addSpacing(12)
+
+        self.move_label = QLabel("Best Move: —")
+        self.move_label.setStyleSheet("font-size: 22px; font-weight: bold; color: #38bdf8;")
+
+        self.eval_label = QLabel("Evaluation: —")
+        self.depth_label = QLabel("Depth: —")
+
+        panel.addWidget(self.move_label)
+        panel.addWidget(self.eval_label)
+        panel.addWidget(self.depth_label)
+
+        panel.addSpacing(12)
+
+        self.analysis_output = QTextEdit()
+        self.analysis_output.setReadOnly(True)
+        self.analysis_output.setPlaceholderText("Engine analysis will appear here...")
+        panel.addWidget(self.analysis_output, 1)
+
+        panel.addWidget(QLabel("Move History"))
+
+        self.history_output = QTextEdit()
+        self.history_output.setReadOnly(True)
+        self.history_output.setMaximumHeight(120)
+        panel.addWidget(self.history_output)
+
+        # Controls
+        root.addSpacing(12)
+
+        controls = QHBoxLayout()
+
+        self.analyze_button = QPushButton("ANALYZE POSITION")
+        self.analyze_button.setStyleSheet("background-color: #238636; font-weight: bold;")
+        self.analyze_button.clicked.connect(self.analyze)
+
+        undo_button = QPushButton("UNDO")
+        undo_button.setStyleSheet("background-color: #374151;")
+        undo_button.clicked.connect(self.undo_move)
+
+        reset_button = QPushButton("RESTART")
+        reset_button.setStyleSheet("background-color: #374151;")
+        reset_button.clicked.connect(self.reset_board)
+
+        controls.addWidget(self.analyze_button)
+        controls.addWidget(undo_button)
+        controls.addWidget(reset_button)
+
+        root.addLayout(controls)
+
+        # FEN input
+        fen_layout = QHBoxLayout()
+
+        self.fen_input = QLineEdit()
+        self.fen_input.setPlaceholderText("Enter FEN position")
+
+        load_button = QPushButton("LOAD FEN")
+        load_button.setStyleSheet("background-color: #374151;")
+        load_button.clicked.connect(self.load_fen)
+
+        fen_layout.addWidget(self.fen_input, 1)
+        fen_layout.addWidget(load_button)
+
+        root.addLayout(fen_layout)
+
+        tpl_status = "Templates loaded" if self.detector.has_templates() else "Not calibrated — click CALIBRATE on a starting board"
+        self.statusBar().showMessage(f"Ready | {tpl_status}")
+
+    def _square_for_cell(self, row, col):
+        if self.board_flipped:
+            return chess.square(7 - col, row)
+        return chess.square(col, 7 - row)
+
+    def on_orientation_changed(self, index):
+        self.board_flipped = (index == 1)
+        self.refresh_board()
+
+    def refresh_board(self):
+        best_from, best_to = self.best_move_squares
+
+        for (row, col), button in self.grid_buttons.items():
+            square = self._square_for_cell(row, col)
+            piece = self.board.piece_at(square)
+            symbol = PIECES[piece.symbol()] if piece else ""
+
+            rank = chess.square_rank(square)
+            file_idx = chess.square_file(square)
+            light = (rank + file_idx) % 2 == 1
+
+            background = "#f0d9b5" if light else "#b58863"
+            color = "#ffffff" if piece and piece.color else "#171717"
+
+            if square == best_from:
+                background = "#7dd3fc"
+            elif square == best_to:
+                background = "#38bdf8"
+
+            if square == self.selected_square:
+                background = "#eab308"
+            elif square in self.legal_targets:
+                background = "#86b96b"
+
+            button.setText(symbol)
+            button.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {background};
+                    color: {color};
+                    font-family: Segoe UI Symbol;
+                    font-size: 42px;
+                    border-radius: 0px;
+                    padding: 0px;
+                }}
+            """)
+
+        turn = "White" if self.board.turn else "Black"
+
+        if self.board.is_checkmate():
+            self.status_label.setText("Checkmate!")
+        elif self.board.is_stalemate():
+            self.status_label.setText("Draw — Stalemate")
+        elif self.board.is_check():
+            self.status_label.setText(f"{turn} is in check")
+        else:
+            self.status_label.setText(f"{turn} to move")
+
+        self.fen_input.setText(self.board.fen())
+        self.update_history()
+
+    def cell_clicked(self, row, col):
+        square = self._square_for_cell(row, col)
+        self.square_clicked(square)
+
+    def square_clicked(self, square):
+        if self.board.is_game_over():
+            return
+
+        piece = self.board.piece_at(square)
+
+        if self.selected_square is None:
+            if piece and piece.color == self.board.turn:
+                self.select_piece(square)
+            return
+
+        if piece and piece.color == self.board.turn:
+            self.select_piece(square)
+            return
+
+        moves = [
+            move for move in self.board.legal_moves
+            if move.from_square == self.selected_square
+            and move.to_square == square
+        ]
+
+        if not moves:
+            self.selected_square = None
+            self.legal_targets = []
+            self.refresh_board()
+            return
+
+        move = moves[0]
+
+        if move.promotion:
+            choice, accepted = QInputDialog.getItem(
+                self,
+                "Promotion",
+                "Choose promotion:",
+                ["Queen", "Rook", "Bishop", "Knight"],
+                0,
+                False
+            )
+            if not accepted:
+                return
+
+            promotion_map = {
+                "Queen": chess.QUEEN,
+                "Rook": chess.ROOK,
+                "Bishop": chess.BISHOP,
+                "Knight": chess.KNIGHT
+            }
+            move = chess.Move(
+                move.from_square,
+                move.to_square,
+                promotion=promotion_map[choice]
+            )
+
+        self.history.append(self.board.copy())
+        self.board.push(move)
+
+        self.selected_square = None
+        self.legal_targets = []
+        self.best_move_squares = (None, None)
+
+        self.refresh_board()
+
+    def select_piece(self, square):
+        self.selected_square = square
+        self.legal_targets = [
+            move.to_square
+            for move in self.board.legal_moves
+            if move.from_square == square
+        ]
+        self.refresh_board()
+
+    def update_history(self):
+        moves = [f"{i + 1}. {move.uci()}" for i, move in enumerate(self.board.move_stack)]
+        self.history_output.setPlainText("\n".join(moves))
+
+    def undo_move(self):
+        if not self.board.move_stack:
+            return
+
+        self.board.pop()
+        if self.history:
+            self.history.pop()
+
+        self.selected_square = None
+        self.legal_targets = []
+        self.best_move_squares = (None, None)
+        self.refresh_board()
+
+    def reset_board(self):
+        self.board.reset()
+        self.history.clear()
+
+        self.selected_square = None
+        self.legal_targets = []
+        self.best_move_squares = (None, None)
+
+        self.move_label.setText("Best Move: —")
+        self.eval_label.setText("Evaluation: —")
+        self.depth_label.setText("Depth: —")
+        self.analysis_output.clear()
+
+        self.refresh_board()
+
+    def load_fen(self):
+        try:
+            new_board = chess.Board(self.fen_input.text().strip())
+            if not new_board.is_valid():
+                raise ValueError("Invalid chess position.")
+
+            self.board = new_board
+            self.history.clear()
+            self.selected_square = None
+            self.legal_targets = []
+            self.best_move_squares = (None, None)
+
+            self.refresh_board()
+        except Exception as error:
+            QMessageBox.warning(self, "Invalid FEN", str(error))
+
+    def _apply_detected_image(self, image, source_label="screen"):
+        try:
+            flipped = (self.orientation_combo.currentIndex() == 1)
+            turn = "w" if self.turn_combo.currentIndex() == 0 else "b"
+
+            result = self.detector.detect_position(image, flipped=flipped, turn=turn)
+            fen = result["fen"]
+            conf = result["confidence"]
+
+            new_board = chess.Board(fen)
+            self.board = new_board
+            self.history.clear()
+            self.selected_square = None
+            self.legal_targets = []
+            self.best_move_squares = (None, None)
+            self.refresh_board()
+
+            self.statusBar().showMessage(
+                f"Detected board from {source_label} (confidence: {conf:.1%})"
+            )
+
+            if self.auto_analyze_checkbox.isChecked() and not self.board.is_game_over():
+                if self.board.is_valid():
+                    self.analyze()
+                else:
+                    self.statusBar().showMessage(
+                        f"Board detected ({conf:.1%}), but position is not a legal chess state — check orientation/pieces."
+                    )
+        except Exception as error:
+            QMessageBox.warning(self, "Board Detection Failed", str(error))
+            self.statusBar().showMessage("Board detection failed")
+
+    def capture_and_detect(self):
+        if not self.detector.has_templates():
+            QMessageBox.information(
+                self,
+                "Calibration Needed",
+                "No piece templates found yet. Open a starting-position board and click 'CALIBRATE (START POS)' first."
+            )
+            return
+
+        self.statusBar().showMessage("Minimizing to capture screen...")
+        self.showMinimized()
+        QTimer.singleShot(350, self._finish_screen_capture)
+
+    def _finish_screen_capture(self):
+        try:
+            _, image = capture_screen_now(save=True)
+        finally:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+        self._apply_detected_image(image, source_label="screen capture")
+
+    def load_image_and_detect(self):
+        filepath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Chessboard Screenshot",
+            "captures",
+            "Images (*.png *.jpg *.jpeg *.bmp)"
+        )
+        if not filepath:
+            return
+
+        image = cv2.imread(filepath)
+        if image is None:
+            QMessageBox.warning(self, "Load Error", "Could not read the selected image file.")
+            return
+
+        self._apply_detected_image(image, source_label=filepath)
+
+    def calibrate_from_screen(self):
+        self.statusBar().showMessage("Minimizing to capture starting position for calibration...")
+        self.showMinimized()
+        QTimer.singleShot(350, self._finish_calibration)
+
+    def _finish_calibration(self):
+        try:
+            _, image = capture_screen_now(save=False)
+        finally:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+        try:
+            bbox, detected_flipped = self.detector.calibrate_from_starting_position(image)
+            self.orientation_combo.setCurrentIndex(1 if detected_flipped else 0)
+            side_text = "Black at bottom" if detected_flipped else "White at bottom"
+            QMessageBox.information(
+                self,
+                "Calibration Successful",
+                f"Piece templates saved!\nDetected board: {bbox[2]}x{bbox[3]} px ({side_text})."
+            )
+            self.statusBar().showMessage("Calibration complete — ready to capture")
+        except Exception as error:
+            QMessageBox.warning(self, "Calibration Failed", str(error))
+            self.statusBar().showMessage("Calibration failed")
+
+    def analyze(self):
+        if self.board.is_game_over():
+            QMessageBox.information(
+                self,
+                "Game Finished",
+                "This position is already finished."
+            )
+            return
+
+        if not self.board.is_valid():
+            QMessageBox.warning(
+                self,
+                "Invalid Position",
+                "The current board is not a valid chess position. Check that both kings are present and side-to-move is correct."
+            )
+            return
+
+        if self.worker is not None and self.worker.isRunning():
+            return
+
+        self.analyze_button.setEnabled(False)
+        self.move_label.setText("Best Move: Calculating...")
+        self.statusBar().showMessage("Stockfish is analyzing...")
+
+        self.worker = AnalysisWorker(self.board.fen())
+        self.worker.finished_analysis.connect(self.analysis_completed)
+        self.worker.failed.connect(self.analysis_failed)
+        self.worker.start()
+
+    def analysis_completed(self, data):
+        self.move_label.setText(f"Best Move: {data['best_move']}")
+        self.eval_label.setText(f"Evaluation: {data['evaluation']}")
+        self.depth_label.setText(f"Depth: {data['depth']}")
+
+        uci = data.get("best_move_uci")
+        if uci and len(uci) >= 4:
+            move = chess.Move.from_uci(uci)
+            self.best_move_squares = (move.from_square, move.to_square)
+            self.refresh_board()
+
+        self.analysis_output.setPlainText(
+            f"Engine: Stockfish\n\n"
+            f"Best move: {data['best_move']} ({uci})\n"
+            f"Evaluation: {data['evaluation']}\n"
+            f"Depth: {data['depth']}\n\n"
+            f"Position:\n{data['position']}"
+        )
+
+        self.analyze_button.setEnabled(True)
+        self.statusBar().showMessage("Analysis completed")
+
+    def analysis_failed(self, error):
+        self.analyze_button.setEnabled(True)
+        QMessageBox.critical(self, "Engine Error", error)
+        self.statusBar().showMessage("Analysis failed")
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = ChessAnalyzerApp()
+    window.show()
+    sys.exit(app.exec())
